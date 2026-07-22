@@ -4,7 +4,7 @@ import pandas as pd
 import io
 import re
 
-app = FastAPI(title="Reconciliation System API & Web UI", version="7.0")
+app = FastAPI(title="Reconciliation System API & Web UI", version="7.1")
 
 def clean_currency(value):
     if pd.isna(value):
@@ -120,12 +120,15 @@ def process_reconciliation(df: pd.DataFrame, filter_mode: str = 'ALL', target_pe
             df.loc[n_idx, 'matched_pair_id'] = p_idx
 
     resolved_pairs_list = []
+    used_as_pair_row_ids = set()  # Set untuk mencatat row_id transaksi yang masuk ke Tabel 2
+
     if filter_mode == 'UNTIL' and target_period:
         for idx, row in unmatched_main.iterrows():
             pair_id = df.loc[row['row_id'], 'matched_pair_id']
             if pair_id != -1:
                 pair_row = df.loc[pair_id]
                 if pair_row['periode_str'] > target_period:
+                    used_as_pair_row_ids.add(pair_row['row_id'])  # Simpan row_id pasangan
                     resolved_pairs_list.append({
                         "Tanggal Jurnal": str(pair_row[col_tgl_jurnal]),
                         "Kode Periode Pasangan": str(pair_row[col_kode_periode]),
@@ -136,15 +139,19 @@ def process_reconciliation(df: pd.DataFrame, filter_mode: str = 'ALL', target_pe
                     })
 
     # -------------------------------------------------------------
-    # 3. LOGIKA TABEL 3: PENGECEKAN SETELAH PERIODE X (POST-PERIOD UNMATCHED CHECK)
+    # 3. LOGIKA TABEL 3: PENGECEKAN SETELAH PERIODE X (EXCLUDE YG SUDAH ADA DI TABEL 2)
     # -------------------------------------------------------------
     hanging_list = []
     if filter_mode == 'UNTIL' and target_period:
-        # Filter data hanya PERIODE > Target Period (misal Periode > 2026-06)
+        # Filter data PERIODE > Target Period
         post_df = df[df['periode_str'] > target_period].copy()
 
+        # KUNCI PERBAIKAN: Buang transaksi yang SUDAH MENJADI PASANGAN (ada di Tabel 2)
+        if used_as_pair_row_ids:
+            post_df = post_df[~post_df['row_id'].isin(used_as_pair_row_ids)].copy()
+
         if not post_df.empty:
-            # Lakukan pencocokan internal khusus di dalam kelompok post_df
+            # Lakukan pencocokan internal khusus di dalam sisa kelompok post_df
             post_df['matched_post'] = False
             for abs_val, group in post_df.groupby('abs_val'):
                 if abs_val == 0:
@@ -157,29 +164,25 @@ def process_reconciliation(df: pd.DataFrame, filter_mode: str = 'ALL', target_pe
                     post_df.loc[pos_indices[i], 'matched_post'] = True
                     post_df.loc[neg_indices[i], 'matched_post'] = True
 
-            # Filter data post_df yang TIDAK ADA PASANGANNYA di periode > X
+            # Filter data post_df yang TIDAK ADA PASANGANNYA sama sekali
             post_unmatched = post_df[~post_df['matched_post']].copy()
 
             # Deteksi Jenis Kode Akun (Awalan 1, 5 vs 2, 3, 4)
             first_digit = kode_akun_header[0] if len(kode_akun_header) > 0 else "1"
 
             if first_digit in ['1', '5']:
-                # Cari nilai negatif
                 target_sign_df = post_unmatched[post_unmatched['nilai_clean'] < 0].copy()
                 opp_sign_df = post_df[post_df['nilai_clean'] > 0].copy()
 
                 if not target_sign_df.empty and not opp_sign_df.empty:
                     min_opp_date = opp_sign_df['tgl_dt'].min()
-                    # Filter tanggal di bawah / sebelum tanggal nilai positif
                     target_sign_df = target_sign_df[target_sign_df['tgl_dt'] <= min_opp_date]
             else:
-                # Kode Akun 2, 3, 4 -> Cari nilai positif
                 target_sign_df = post_unmatched[post_unmatched['nilai_clean'] > 0].copy()
                 opp_sign_df = post_df[post_df['nilai_clean'] < 0].copy()
 
                 if not target_sign_df.empty and not opp_sign_df.empty:
                     min_opp_date = opp_sign_df['tgl_dt'].min()
-                    # Filter tanggal di bawah / sebelum tanggal nilai negatif
                     target_sign_df = target_sign_df[target_sign_df['tgl_dt'] <= min_opp_date]
 
             if not target_sign_df.empty:
@@ -550,7 +553,7 @@ async def home_ui():
                 resolvedSection.classList.add('hidden');
             }
 
-            // Render Table 3 (Tabel Menggantung Post-Period)
+            // Render Table 3
             if (res.has_hanging_after) {
                 renderTable('hangingTableHeader', 'hangingTableBody', 'hangingTableFooter', res.hanging_columns, res.hanging_data, res.total_nilai_hanging_after);
                 hangingSection.classList.remove('hidden');
